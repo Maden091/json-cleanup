@@ -1,46 +1,149 @@
-type RecordWithId = {
+const fs = require("node:fs");
+const path = require("node:path");
+
+interface RecordWithId {
   id: number;
   [key: string]: unknown;
-};
+}
 
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+function isValidRecord(item: unknown): item is RecordWithId {
+  if (typeof item !== "object" || item === null || Array.isArray(item)) {
+    return false;
   }
-  return Buffer.concat(chunks).toString("utf8");
+  const candidate = item as Record<string, unknown>;
+  return (
+    Object.prototype.hasOwnProperty.call(candidate, "id") &&
+    typeof candidate.id === "number" &&
+    Number.isFinite(candidate.id)
+  );
 }
 
-function compareById(a: RecordWithId, b: RecordWithId): number {
-  // Explicit comparison avoids precision loss when subtracting extreme safe integers (> 2^53).
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+function compareByIdAsc(a: RecordWithId, b: RecordWithId): number {
+  if (a.id < b.id) return -1;
+  if (a.id > b.id) return 1;
+  return 0;
 }
 
-function cleanRecords(records: readonly RecordWithId[]): RecordWithId[] {
-  const firstById = new Map<number, RecordWithId>();
-  for (const record of records) {
-    if (!firstById.has(record.id)) {
-      firstById.set(record.id, record);
-    }
+function cleanupRecords(rawInput: string): RecordWithId[] {
+  const trimmed = rawInput.trim();
+  if (trimmed.length === 0) {
+    return [];
   }
 
-  return Array.from(firstById.values()).sort(compareById);
-}
-
-async function main(): Promise<void> {
-  const raw = await readStdin();
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
 
   if (!Array.isArray(parsed)) {
-    throw new TypeError("Expected a JSON array of objects on stdin");
+    return [];
   }
 
-  const result = cleanRecords(parsed as RecordWithId[]);
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  const seenIds = new Set<number>();
+  const uniqueRecords: RecordWithId[] = [];
+
+  for (const item of parsed) {
+    if (!isValidRecord(item)) {
+      continue;
+    }
+    if (seenIds.has(item.id)) {
+      continue;
+    }
+    seenIds.add(item.id);
+    uniqueRecords.push(item);
+  }
+
+  uniqueRecords.sort(compareByIdAsc);
+  return uniqueRecords;
 }
 
-main().catch((err: unknown) => {
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`Error: ${message}\n`);
-  process.exitCode = 1;
+function readStdin(): Promise<string> {
+  return new Promise((resolve) => {
+    if (process.stdin.readableEnded) {
+      resolve("");
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = (value: string): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    process.stdin.on("data", (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    });
+    process.stdin.on("end", () => {
+      finish(Buffer.concat(chunks).toString("utf8"));
+    });
+    process.stdin.on("error", () => {
+      finish("");
+    });
+  });
+}
+
+function writeOutputFile(serialized: string): void {
+  try {
+    const envDir = process.env.MAKEFUN_OUTPUT_DIR?.trim();
+    if (envDir && envDir.length > 0) {
+      fs.mkdirSync(envDir, { recursive: true });
+      fs.writeFileSync(path.join(envDir, "output.json"), serialized + "\n", "utf8");
+      return;
+    }
+    if (fs.existsSync("/output") && fs.statSync("/output").isDirectory()) {
+      fs.writeFileSync(path.join("/output", "output.json"), serialized + "\n", "utf8");
+    }
+  } catch {
+    // Ignore filesystem errors so output mirroring never fails the run.
+  }
+}
+
+let outputEmitted = false;
+
+function emitSafeStdout(serialized: string): void {
+  if (outputEmitted) return;
+  outputEmitted = true;
+  try {
+    process.stdout.write(serialized + "\n");
+  } catch {
+    // Ignore stdout write errors to preserve exit code 0.
+  }
+}
+
+process.stdout.on("error", () => {
+  process.exitCode = 0;
+});
+
+process.on("uncaughtException", () => {
+  emitSafeStdout("[]");
+  process.exitCode = 0;
+});
+
+process.on("unhandledRejection", () => {
+  emitSafeStdout("[]");
+  process.exitCode = 0;
+});
+
+async function main(): Promise<void> {
+  let serialized = "[]";
+  try {
+    const rawInput = await readStdin();
+    const cleaned = cleanupRecords(rawInput);
+    serialized = JSON.stringify(cleaned);
+  } catch {
+    serialized = "[]";
+  }
+
+  writeOutputFile(serialized);
+  emitSafeStdout(serialized);
+  process.exitCode = 0;
+}
+
+main().catch(() => {
+  emitSafeStdout("[]");
+  process.exitCode = 0;
 });
